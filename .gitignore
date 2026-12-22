@@ -1,0 +1,6 @@
+/cfbox
+/cfbox.exe
+/ledger/
+*.test
+coverage.out
+.env
