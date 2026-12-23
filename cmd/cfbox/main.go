@@ -20,7 +20,7 @@ func main() {
 }
 
 func run(args []string, base string) error {
-	const usage = "usage: cfbox {sync|check|apply|remove} --worker NAME --ledger DIR [options]"
+	const usage = "usage: cfbox {sync|check|apply|remove} [--config FILE] [--worker NAME] [--ledger DIR] [options]"
 	if len(args) == 0 {
 		return errors.New(usage)
 	}
@@ -35,6 +35,8 @@ func run(args []string, base string) error {
 	}
 	var o options
 	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
+	file := fs.String("config", "cfbox.json", "project configuration file")
+	fs.StringVar(&o.profile, "profile", "", "Cloudflare CLI auth profile")
 	fs.StringVar(&o.worker, "worker", "", "Worker name")
 	fs.StringVar(&o.dir, "ledger", "", "ledger directory")
 	fs.StringVar(&o.account, "account-id", "", "Cloudflare account")
@@ -56,8 +58,14 @@ func run(args []string, base string) error {
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
-	if fs.NArg() != 0 || o.worker == "" || o.dir == "" {
+	if fs.NArg() != 0 {
 		return errors.New(usage)
+	}
+	if err := o.loadConfig(*file, fs, cmd == "check"); err != nil {
+		return err
+	}
+	if o.worker == "" || o.dir == "" {
+		return errors.New("worker and ledger are required via flags or configuration")
 	}
 	if o.config.First && o.scriptPath == "" {
 		return errors.New("--run-worker-first requires --script")
@@ -66,7 +74,7 @@ func run(args []string, base string) error {
 }
 
 type options struct {
-	worker, dir, account            string
+	worker, dir, account, profile   string
 	prefix, local, scriptPath, date string
 	dry, disable                    bool
 	config                          cloudflare.Config
@@ -125,7 +133,7 @@ func (o options) execute(cmd, base string) error {
 			return err
 		}
 	}
-	client, err := cloudflare.New(base, o.account, o.worker)
+	client, err := cloudflare.New(base, o.account, o.worker, o.profile)
 	if err != nil {
 		return err
 	}

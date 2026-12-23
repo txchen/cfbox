@@ -15,9 +15,22 @@ Build with Go 1.24 or later.
 go build -o cfbox ./cmd/cfbox
 ```
 
-Set `CLOUDFLARE_API_TOKEN` with access to edit Workers scripts and set `CLOUDFLARE_ACCOUNT_ID`. The `--account-id` flag takes precedence.
+Set `CLOUDFLARE_API_TOKEN` with access to edit Workers scripts, or sign in with the Cloudflare CLI. An API token always takes priority over OAuth credentials.
 
-Without an API token, cfbox reads the default Cloudflare CLI OAuth profile at `cloudflare/config/default.json` under `XDG_CONFIG_HOME`. If that variable is unset, the base directory depends on the platform.
+### Choose a profile and account
+
+Use `cf auth login` for the default profile. To create a named profile and bind it to the current directory and its descendants, run these commands.
+
+```sh
+cf auth create publishing
+cf auth activate publishing .
+```
+
+- **OAuth profile** — `--profile` > `CLOUDFLARE_AUTH_PROFILE` > config `profile` > nearest directory binding > `default`. Use `--profile default` to bypass a binding.
+- **Account** — `--account-id` > `CLOUDFLARE_ACCOUNT_ID` > config `accountId` > automatic discovery. Discovery requires exactly one accessible account. A profile can have access to several accounts.
+- Named profiles accept ASCII letters, digits, hyphens and underscores. The names `default` and `staging` are reserved, ignoring case. Only lowercase `default` selects the fallback profile explicitly.
+
+cfbox reads plaintext OAuth files from `cloudflare/config/<name>.json` and directory bindings from `cloudflare/profiles/directory-bindings.json` under `XDG_CONFIG_HOME`. If that variable is unset, the base directory depends on the platform.
 
 | Platform | Default base directory |
 | --- | --- |
@@ -25,7 +38,37 @@ Without an API token, cfbox reads the default Cloudflare CLI OAuth profile at `c
 | Windows | `%APPDATA%\xdg.config` (falls back to `%USERPROFILE%\AppData\Roaming\xdg.config`) |
 | Other | `~/.config` |
 
-Run `cf auth login` if the profile is missing or expired. If neither `--account-id` nor `CLOUDFLARE_ACCOUNT_ID` is set, cfbox queries Cloudflare and requires exactly one accessible account.
+To renew expired credentials, repeat `cf auth login` or `cf auth create <name>`. For keyring-encrypted profiles, set `CLOUDFLARE_API_TOKEN` to keep keyring storage enabled.
+
+To switch to plaintext storage, run `cf auth login --no-use-keyring`. **This removes encrypted credentials for all profiles.** Re-authenticate each named profile with `cf auth create <name>`.
+
+## Project settings
+
+Place an optional `cfbox.json` in the working directory or pass `--config <path>` to any command. An explicit file must exist and replaces automatic discovery. Use only trusted project files because they select the deployment target and script. Keep credentials out of JSON. Unknown fields and trailing JSON values are rejected.
+
+```json
+{
+  "worker": "demo",
+  "ledger": "state",
+  "profile": "publishing",
+  "script": "worker.mjs",
+  "compatibilityDate": "2025-04-01",
+  "htmlHandling": "none",
+  "notFoundHandling": "none",
+  "runWorkerFirst": true,
+  "noWorkersDev": true
+}
+```
+
+```sh
+./cfbox sync --prefix /g/app/ --dir ./dist
+./cfbox check
+./cfbox check --config settings.json --profile default
+```
+
+All fields are optional. Add `accountId` as a string to select one account. Supply `worker` and `ledger` in the file or on the command line. For assets-only deployments, omit `script` and `runWorkerFirst`.
+
+Explicit flags override environment variables, then file settings, then built-in defaults. For example, `--no-workers-dev=false` overrides `true` in the file and leaves the current subdomain settings alone. Configured `ledger` and `script` paths are relative to the file's directory. Command-line paths and directory bindings use the working directory. `check` accepts the same file and ignores deployment settings.
 
 ## Publish two prefixes
 
@@ -58,7 +101,7 @@ Both commands rely on Cloudflare retaining the referenced bytes. If content is m
 
 ## Worker settings
 
-Repeat the desired deployment flags on every `sync`, `apply` and `remove`. Omit `--script` for assets-only deployments. To run a single bundled ES module before serving assets, save this example as `worker.mjs`.
+Set deployment options in the project file or pass them to each `sync`, `apply` and `remove`. To run a single bundled ES module before serving assets, save this example as `worker.mjs`.
 
 ```js
 export default {
@@ -74,7 +117,7 @@ export default {
   --compatibility-date 2025-04-01 --no-workers-dev
 ```
 
-The default compatibility date is `2025-04-01`. Cloudflare supplies routing defaults for omitted options. Use `--html-handling none` to request literal HTML filenames. Without `--no-workers-dev`, cfbox leaves subdomain settings alone. Enable the subdomain separately if needed.
+The default compatibility date is `2025-04-01`. Cloudflare supplies routing defaults for omitted options. Use `--html-handling none` to request literal HTML filenames. Unless `noWorkersDev` is enabled, cfbox leaves subdomain settings alone. Enable the subdomain separately if needed.
 
 A successful deployment triggers an atomic ledger rename or deletion. Disabling workers.dev and preview URLs is a separate API call after deployment. If it fails, the new deployment remains live. Check routing immediately. A process interruption, lost deployment response or local filesystem failure can also leave the ledger behind the live version. Reconcile the ledger before the next deployment.
 

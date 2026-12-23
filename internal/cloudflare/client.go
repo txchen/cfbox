@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -23,15 +22,12 @@ type Client struct {
 
 var identifier = regexp.MustCompile("^[A-Za-z0-9_-]+$")
 
-func New(base, account, worker string) (*Client, error) {
-	token, err := credentials()
+func New(base, account, worker, profile string) (*Client, error) {
+	token, err := credentials(profile)
 	if err != nil {
 		return nil, err
 	}
 	c := &Client{base: base, token: token, http: &http.Client{Timeout: 3 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
-	if account == "" {
-		account = os.Getenv("CLOUDFLARE_ACCOUNT_ID")
-	}
 	if account == "" {
 		var accounts []struct {
 			ID string `json:"id"`
