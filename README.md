@@ -87,6 +87,16 @@ The second publish only needs `state` and `build-b`. Each sync replaces all file
 - cfbox sends the complete manifest to [Cloudflare Direct Upload](https://developers.cloudflare.com/workers/static-assets/direct-upload/). It prints the requested buckets and uploads only those hashes. If any requested content is unavailable, it lists the affected prefixes and paths and stops before uploading.
 - `check` opens an upload session and exits successfully when no uploads are needed. It cannot verify which version is live or whether routing works.
 
+### Update part of a prefix
+
+Pass `--overlay` to `sync` to add or update files under an existing prefix without deleting unmentioned paths in that prefix's ledger.
+
+```sh
+./cfbox sync --worker demo --ledger state --prefix a --dir patch-a --overlay
+```
+
+The prefix must already exist in the ledger. Like a full sync, `--overlay` works with `--dry-run` and stops before uploading or changing the ledger if Cloudflare requests a retained hash that is not present in `--dir`.
+
 ## Roll back or remove a prefix
 
 Keep ledger history in version control and retain a separate backup of the original assets. To restore one prefix from a known revision, restore its JSON file and apply the complete ledger.

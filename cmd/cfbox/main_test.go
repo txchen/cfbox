@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -277,5 +279,302 @@ func TestRoutingFailureAfterDeployment(t *testing.T) {
 	l, err := assets.Load(dir)
 	if err != nil || l["/a/"].Files["/a/x"].Size != 3 {
 		t.Fatalf("deployed ledger missing: %v", err)
+	}
+}
+
+func captureStdout(t *testing.T, fn func() error) (string, error) {
+	t.Helper()
+	orig := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	defer func() { os.Stdout = orig }()
+	var buf bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(&buf, r)
+		done <- err
+	}()
+	runErr := fn()
+	w.Close()
+	copyErr := <-done
+	r.Close()
+	if copyErr != nil {
+		t.Fatal(copyErr)
+	}
+	return buf.String(), runErr
+}
+
+func seedEntry(t *testing.T, dir, prefix string, files assets.Manifest) {
+	t.Helper()
+	l := assets.Ledger{}
+	if err := l.Replace(dir, prefix, files); err != nil {
+		t.Fatal(err)
+	}
+	staged, err := l[prefix].Stage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l[prefix].Commit(staged); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOverlaySync(t *testing.T) {
+	dir, local := t.TempDir(), t.TempDir()
+	keep := assets.File{Hash: strings.Repeat("1", 32), Size: 4}
+	oldUpdate := assets.File{Hash: strings.Repeat("2", 32), Size: 3}
+	other := assets.File{Hash: strings.Repeat("3", 32), Size: 5}
+
+	samePath := write(t, local, "same.txt", "same")
+	same, err := assets.Encode(samePath, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, local, "update.txt", "new")
+	write(t, local, "added.txt", "add")
+
+	seedEntry(t, dir, "/a/", assets.Manifest{
+		"/a/keep.txt":   keep,
+		"/a/same.txt":   same,
+		"/a/update.txt": oldUpdate,
+	})
+	seedEntry(t, dir, "/b/", assets.Manifest{
+		"/b/other.txt": other,
+	})
+	beforeB, err := os.ReadFile(filepath.Join(dir, "b.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	scanned, _, err := assets.Scan(local, "/a/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	newUpdate := scanned["/a/update.txt"]
+	added := scanned["/a/added.txt"]
+	wantManifest := assets.Manifest{
+		"/a/keep.txt":   keep,
+		"/a/same.txt":   same,
+		"/a/update.txt": newUpdate,
+		"/a/added.txt":  added,
+		"/b/other.txt":  other,
+	}
+
+	var uploads, deploys atomic.Int32
+	uploaded := map[string]string{}
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.RequestURI() {
+		case sessionPath:
+			if got := manifest(t, r); !maps.Equal(got, wantManifest) {
+				t.Errorf("manifest = %v, want %v", got, wantManifest)
+			}
+			fmt.Fprintf(w, `{"success":true,"result":{"jwt":"session","buckets":[[%q,%q]]}}`, newUpdate.Hash, added.Hash)
+		case uploadPath:
+			uploads.Add(1)
+			reader, err := r.MultipartReader()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			for {
+				part, err := reader.NextPart()
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				body, err := io.ReadAll(part)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if part.Header.Get("Content-Type") != "text/plain; charset=utf-8" {
+					t.Errorf("unexpected content-type %q", part.Header.Get("Content-Type"))
+				}
+				uploaded[part.FormName()] = string(body)
+			}
+			w.WriteHeader(201)
+			fmt.Fprint(w, `{"success":true,"result":{"jwt":"complete"}}`)
+		case deployPath:
+			deploys.Add(1)
+			if !strings.Contains(r.FormValue("metadata"), `"jwt":"complete"`) {
+				t.Error("missing completion token")
+			}
+			fmt.Fprint(w, `{"success":true}`)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.RequestURI())
+		}
+	}
+
+	out, err := captureStdout(t, func() error {
+		return invoke(t, dir, handler, "sync", "--prefix", "a", "--dir", local, "--overlay")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "/a/ +1 / ~1 / -0\n") {
+		t.Fatalf("unexpected diff output: %q", out)
+	}
+	if uploads.Load() != 1 || deploys.Load() != 1 {
+		t.Fatalf("uploads=%d deploys=%d", uploads.Load(), deploys.Load())
+	}
+	wantUploaded := map[string]string{
+		newUpdate.Hash: "bmV3",
+		added.Hash:     "YWRk",
+	}
+	if !maps.Equal(uploaded, wantUploaded) {
+		t.Fatalf("uploaded = %v, want %v", uploaded, wantUploaded)
+	}
+
+	rawA, err := os.ReadFile(filepath.Join(dir, "a.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entryA assets.Entry
+	if err := json.Unmarshal(rawA, &entryA); err != nil {
+		t.Fatal(err)
+	}
+	wantA := assets.Manifest{
+		"/a/keep.txt":   keep,
+		"/a/same.txt":   same,
+		"/a/update.txt": newUpdate,
+		"/a/added.txt":  added,
+	}
+	if entryA.Prefix != "/a/" || !maps.Equal(entryA.Files, wantA) {
+		t.Fatalf("committed a.json = %+v, want files %v", entryA, wantA)
+	}
+	afterB, err := os.ReadFile(filepath.Join(dir, "b.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(beforeB, afterB) {
+		t.Fatal("unrelated prefix ledger changed")
+	}
+	l, err := assets.Load(dir)
+	if err != nil || len(l) != 2 || !maps.Equal(l["/a/"].Files, wantA) || !maps.Equal(l["/b/"].Files, assets.Manifest{"/b/other.txt": other}) {
+		t.Fatalf("loaded ledger mismatch: %v %+v", err, l)
+	}
+}
+
+func TestOverlayDryRun(t *testing.T) {
+	dir, local := t.TempDir(), t.TempDir()
+	keep := assets.File{Hash: strings.Repeat("1", 32), Size: 4}
+	oldUpdate := assets.File{Hash: strings.Repeat("2", 32), Size: 3}
+
+	samePath := write(t, local, "same.txt", "same")
+	same, err := assets.Encode(samePath, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, local, "update.txt", "new")
+	write(t, local, "added.txt", "add")
+
+	seedEntry(t, dir, "/a/", assets.Manifest{
+		"/a/keep.txt":   keep,
+		"/a/same.txt":   same,
+		"/a/update.txt": oldUpdate,
+	})
+	before, err := os.ReadFile(filepath.Join(dir, "a.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := captureStdout(t, func() error {
+		return invoke(t, dir, func(http.ResponseWriter, *http.Request) {
+			t.Error("dry run contacted API")
+		}, "sync", "--prefix", "a", "--dir", local, "--overlay", "--dry-run")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "/a/ +1 / ~1 / -0\n") {
+		t.Fatalf("unexpected dry-run diff: %q", out)
+	}
+	after, err := os.ReadFile(filepath.Join(dir, "a.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatal("dry run modified ledger")
+	}
+}
+
+func TestOverlayUnknownPrefix(t *testing.T) {
+	dir, local := seed(t), t.TempDir()
+	write(t, local, "new.txt", "abc")
+
+	err := invoke(t, dir, func(http.ResponseWriter, *http.Request) {
+		t.Error("unexpected API call")
+	}, "sync", "--prefix", "b", "--dir", local, "--overlay")
+	if err == nil || !strings.Contains(err.Error(), "unknown prefix /b/") {
+		t.Fatalf("expected unknown prefix error, got %v", err)
+	}
+	l, err := assets.Load(dir)
+	if err != nil || len(l) != 1 || len(l["/a/"].Files) != 2 {
+		t.Fatalf("ledger changed: %v %+v", err, l)
+	}
+
+	missing := filepath.Join(t.TempDir(), "missing")
+	err = invoke(t, missing, func(http.ResponseWriter, *http.Request) {
+		t.Error("unexpected API call")
+	}, "sync", "--prefix", "a", "--dir", local, "--overlay")
+	if err == nil || !strings.Contains(err.Error(), "unknown prefix /a/") {
+		t.Fatalf("expected unknown prefix error for missing ledger dir, got %v", err)
+	}
+	if _, statErr := os.Stat(missing); !os.IsNotExist(statErr) {
+		t.Fatalf("missing ledger dir should not be created: %v", statErr)
+	}
+
+	for _, cmd := range []string{"check", "apply", "remove"} {
+		if err := run([]string{cmd, "--overlay"}, ""); err == nil || !strings.Contains(err.Error(), "overlay") {
+			t.Errorf("%s accepted --overlay: %v", cmd, err)
+		}
+	}
+}
+
+func TestOverlayMissingRetainedHash(t *testing.T) {
+	dir, local := t.TempDir(), t.TempDir()
+	keep := assets.File{Hash: strings.Repeat("1", 32), Size: 4}
+	oldUpdate := assets.File{Hash: strings.Repeat("2", 32), Size: 3}
+	seedEntry(t, dir, "/a/", assets.Manifest{
+		"/a/keep.txt":   keep,
+		"/a/update.txt": oldUpdate,
+	})
+	before, err := os.ReadFile(filepath.Join(dir, "a.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	write(t, local, "update.txt", "new")
+	write(t, local, "added.txt", "add")
+
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		if r.Method+" "+r.URL.Path != sessionPath {
+			t.Errorf("unexpected upload or deploy: %s %s", r.Method, r.URL.Path)
+			return
+		}
+		m := manifest(t, r)
+		buckets := [][]string{{m["/a/added.txt"].Hash, m["/a/keep.txt"].Hash}}
+		json.NewEncoder(w).Encode(map[string]any{
+			"success": true,
+			"result":  map[string]any{"jwt": "session", "buckets": buckets},
+		})
+	}
+
+	err = invoke(t, dir, handler, "sync", "--prefix", "a", "--dir", local, "--overlay")
+	if err == nil || !strings.Contains(err.Error(), "/a/ /a/keep.txt") || !strings.Contains(err.Error(), keep.Hash) {
+		t.Fatalf("expected missing retained hash error, got %v", err)
+	}
+	after, err := os.ReadFile(filepath.Join(dir, "a.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatal("ledger changed after preflight failure")
 	}
 }

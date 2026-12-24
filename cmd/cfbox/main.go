@@ -4,6 +4,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"sort"
 	"strings"
@@ -46,6 +47,7 @@ func run(args []string, base string) error {
 	if cmd == "sync" {
 		fs.StringVar(&o.local, "dir", "", "local asset directory")
 		fs.BoolVar(&o.dry, "dry-run", false, "only compute local diff")
+		fs.BoolVar(&o.overlay, "overlay", false, "add or update files without deleting unmentioned paths")
 	}
 	if cmd != "check" {
 		fs.StringVar(&o.scriptPath, "script", "", "ES module with ASSETS binding")
@@ -76,7 +78,7 @@ func run(args []string, base string) error {
 type options struct {
 	worker, dir, account, profile   string
 	prefix, local, scriptPath, date string
-	dry, disable                    bool
+	dry, overlay, disable           bool
 	config                          cloudflare.Config
 }
 
@@ -108,9 +110,17 @@ func (o options) execute(cmd, base string) error {
 			if o.local == "" {
 				return errors.New("--dir is required")
 			}
+			if o.overlay && !exists {
+				return fmt.Errorf("unknown prefix %s", prefix)
+			}
 			files, sources, err = assets.Scan(o.local, prefix)
 			if err != nil {
 				return err
+			}
+			if o.overlay {
+				merged := maps.Clone(old.Files)
+				maps.Copy(merged, files)
+				files = merged
 			}
 			if err = ledger.Replace(o.dir, prefix, files); err != nil {
 				return err
